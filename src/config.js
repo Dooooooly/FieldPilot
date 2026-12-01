@@ -6,7 +6,7 @@
  */
 
 export const CONFIG = {
-    version: '2026.11.24.3',
+    version: '2026.12.01.1',
 
     storage: {
         databaseName: 'FieldPilotCore',

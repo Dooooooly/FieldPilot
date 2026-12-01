@@ -23,6 +23,7 @@ function writeRegionListSetting(key, values) {
 const SETTINGS_KEY = 'app_settings';
 const OPTIMIZE_MODE_KEY = 'optimizeMode';
 const PRESETS_KEY = 'route_presets';
+const PERSONAL_SYNC_KEY = 'fieldpilot_personal_sync_v1';
 const ROUTE_API_KEY = 'routeApi';
 // 지도 SDK 키는 서버의 /api/public-config에서 런타임에 받는다.
 // (카카오 개발자 콘솔에서 허용 도메인도 반드시 제한해야 합니다.)
@@ -1913,6 +1914,8 @@ async function refreshSettingsTab() {
     updateAuthorizationUI();
 
     updateSettingsConnectionUI();
+    refreshPersonalSyncUI();
+    syncPersonalProfile();
 
 
     if (isAuthorized()) {
@@ -2012,7 +2015,7 @@ function scheduleAutoSync() {
     }
 
     autoSyncTimer = setTimeout(async function() {
-        autoSyncTimer = null;
+
         if (placeSyncInProgress) {
             placeSyncPending = true;
             return;
@@ -3312,27 +3315,7 @@ function renderWaypointList() {
 // ============================================================
 // 11. 경유지 검색
 // ============================================================
-let waypointSearchGeneration = 0;
-async function refreshWaypointPlaces(region) {
-    if (!region || !navigator.onLine || autoSyncTimer || placeSyncInProgress || placeSyncPending) return;
-    try {
-        const data = await serverGet('/api/places?region=' + encodeURIComponent(region));
-        // 아직 전송하지 않은 편집은 서버 목록으로 덮어쓰지 않는다.
-        if (region !== currentRegion || autoSyncTimer || placeSyncInProgress || placeSyncPending || !Array.isArray(data?.places)) return;
-        places = data.places;
-        const key = getStorageKey(region);
-        localStorage.setItem(key, JSON.stringify(places));
-        fieldPilotCore()?.storage?.setValue(key, places).catch(console.warn);
-        renderPlaces();
-        if (kakaoMap) renderNearbyPlaceClusters();
-    } catch (error) {
-        console.warn('[경유지] 최신 목록 조회 실패, 저장된 현장으로 검색:', error.message);
-    }
-}
-
 function searchWaypoint(query) {
-    const generation = ++waypointSearchGeneration;
-    clearTimeout(window._waypointSearchTimer);
     let container = document.getElementById('waypointSearchResults');
     if (!query || query.length < 1) {
         container.style.display = 'none';
@@ -3340,9 +3323,6 @@ function searchWaypoint(query) {
     }
     clearTimeout(window._waypointSearchTimer);
     window._waypointSearchTimer = setTimeout(async function() {
-        const region = currentRegion;
-        await refreshWaypointPlaces(region);
-        if (generation !== waypointSearchGeneration || region !== currentRegion) return;
         let placeResults = [];
         let lowerQuery = query.toLowerCase();
         for (let i = 0; i < places.length; i++) {
@@ -3358,9 +3338,8 @@ function searchWaypoint(query) {
                 });
             }
         }
-        placeResults = placeResults.slice(0, 30);
+        placeResults = placeResults.slice(0, 5);
         let kakaoResults = await searchKakaoPlaces(query, 5);
-        if (generation !== waypointSearchGeneration || region !== currentRegion) return;
         kakaoResults = kakaoResults.slice(0, 5);
         let allResults = [];
         let seenNames = {};
@@ -3475,12 +3454,14 @@ function applySort() {
 }
 
 function getFilteredAndSortedPlaces() {
+    const profile = activePersonalProfile();
+    personalFavoriteIds = profile ? effectivePersonalData(profile).favorites : new Set();
     if (!places || places.length === 0) return [];
 
     let filtered = [...places];
     
     if (favFilterActive) {
-        filtered = filtered.filter(function(p) { return p.favorite === true; });
+        filtered = filtered.filter(isFavoritePlace);
     }
     
     if (currentSort === 'no-coord') {
@@ -3516,8 +3497,9 @@ function renderPlaces(filtered) {
     for (let i = 0; i < data.length; i++) {
         let p = data[i];
         let shortAddr = shortenAddress(p.address || '');
-        let starIcon = p.favorite ? '★' : '☆';
-        let starClass = p.favorite ? 'fav active' : 'fav inactive';
+        const favorite = isFavoritePlace(p);
+        let starIcon = favorite ? '★' : '☆';
+        let starClass = favorite ? 'fav active' : 'fav inactive';
         let remarkDisplay = p.remark ? '<span class="remark">' + escapeHtml(p.remark) + '</span>' : '';
 
         let hasCoords = (p.lat && p.lng && p.lat !== 0 && p.lng !== 0);
@@ -3920,6 +3902,14 @@ function resetAll() {
 function toggleFavorite(id) {
     let place = places.find(function(p) { return p.id === id; });
     if (!place) return;
+    const profile = activePersonalProfile();
+    if (profile) {
+        const value = !isFavoritePlace(place);
+        if (!queuePersonalOperations(profile, [{ type: 'favorite', region: currentRegion, id: String(id), value }])) return;
+        searchPlaces();
+        showTabStatus('tab-list', value ? '⭐ 개인 즐겨찾기 추가됨' : '⭐ 개인 즐겨찾기 해제됨', 'ok');
+        return;
+    }
     place.favorite = !place.favorite;
     savePlaces();
     scheduleAutoSync();
@@ -6232,9 +6222,201 @@ function clearRouteMarkers() {
 // ============================================================
 // 24. 프리셋 관리
 // ============================================================
+function readLocalPresets() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(PRESETS_KEY) || '[]');
+        return Array.isArray(saved) ? saved : [];
+    } catch {
+        return [];
+    }
+}
+
+let linkedPersonalProfile = null;
+try {
+    linkedPersonalProfile = JSON.parse(localStorage.getItem(PERSONAL_SYNC_KEY) || 'null');
+} catch {}
+let personalSyncRequest = null;
+let personalLinking = false;
+let personalFavoriteIds = new Set();
+
+function personalAuthScope() {
+    if (!isAuthorized() || isVisitor()) return '';
+    if (fieldPilotAuth.role === 'master') return 'master';
+    return fieldPilotAuth.role === 'region' ? 'region:' + fieldPilotAuth.region : '';
+}
+
+function activePersonalProfile() {
+    const scope = personalAuthScope();
+    return scope && linkedPersonalProfile?.scope === scope ? linkedPersonalProfile : null;
+}
+
+function effectivePersonalData(profile) {
+    const routes = new Map(profile.presets.map(preset => [String(preset.id), preset]));
+    const favorites = new Set((profile.favorites[currentRegion] || []).map(String));
+    for (const operation of profile.pending) {
+        if (operation.type === 'preset') {
+            if (operation.value) routes.set(operation.id, operation.value);
+            else routes.delete(operation.id);
+        } else if (operation.region === currentRegion) {
+            if (operation.value) favorites.add(operation.id);
+            else favorites.delete(operation.id);
+        }
+    }
+    return { presets: [...routes.values()], favorites };
+}
+
+function isFavoritePlace(place) {
+    return activePersonalProfile() ? personalFavoriteIds.has(String(place.id)) : place.favorite === true;
+}
+
+function persistPersonalProfile(profile) {
+    localStorage.setItem(PERSONAL_SYNC_KEY, JSON.stringify(profile));
+}
+
+function refreshPersonalViews() {
+    loadPresets();
+    if (document.getElementById('searchPlace')) searchPlaces();
+}
+
+function queuePersonalOperations(profile, operations) {
+    profile.pending.push(...operations);
+    try {
+        persistPersonalProfile(profile);
+    } catch {
+        profile.pending.splice(-operations.length);
+        alert('브라우저 저장 공간이 부족해 변경을 저장하지 못했습니다.');
+        return false;
+    }
+    refreshPersonalSyncUI();
+    syncPersonalProfile();
+    return true;
+}
+
+function refreshPersonalSyncUI(message) {
+    const section = document.getElementById('personalSyncSettings');
+    if (!section) return;
+    section.hidden = !personalAuthScope();
+    const profile = activePersonalProfile();
+    document.getElementById('personalSyncLinkControls').hidden = !!profile;
+    document.getElementById('personalSyncActiveControls').hidden = !profile;
+    document.getElementById('personalSyncStatus').textContent = message || (profile
+        ? (profile.pending.length ? '연결됨 · 저장 대기 ' + profile.pending.length + '건' : '이 기기 연결됨')
+        : '이 기기에 저장 중');
+    const note = document.getElementById('personalPresetStatus');
+    if (note) note.textContent = profile ? '개인 동기화 연결됨' : '이 기기에 저장 중 · 설정에서 기기 연결';
+}
+
+async function syncPersonalProfile() {
+    if (personalSyncRequest) return personalSyncRequest;
+    const profile = activePersonalProfile();
+    if (!profile || !navigator.onLine) return;
+    personalSyncRequest = (async () => {
+        try {
+            let changed = false;
+            do {
+                const operations = profile.pending.slice(0, 50);
+                const data = await serverPost('/api/personal/sync', { key: profile.key, operations });
+                if (linkedPersonalProfile !== profile) return;
+                if (!Array.isArray(data?.presets) || !data.favorites) throw new Error('개인 저장 목록을 읽을 수 없습니다.');
+                changed ||= operations.length > 0 ||
+                    JSON.stringify(profile.presets) !== JSON.stringify(data.presets) ||
+                    JSON.stringify(profile.favorites) !== JSON.stringify(data.favorites);
+                profile.presets = data.presets;
+                profile.favorites = data.favorites;
+                profile.pending.splice(0, operations.length);
+                if (changed) persistPersonalProfile(profile);
+            } while (profile.pending.length && activePersonalProfile() === profile);
+            if (changed) refreshPersonalViews();
+            refreshPersonalSyncUI('개인 동기화 완료');
+        } catch (error) {
+            if (linkedPersonalProfile === profile) refreshPersonalSyncUI('동기화 지연 · ' + error.message);
+        }
+    })();
+    try { await personalSyncRequest; } finally { personalSyncRequest = null; }
+}
+
+async function linkPersonalProfile(create) {
+    const scope = personalAuthScope();
+    if (!scope || personalLinking || activePersonalProfile()) return;
+    if (!navigator.onLine) return refreshPersonalSyncUI('인터넷에 연결한 뒤 다시 시도하세요.');
+    const input = document.getElementById('personalSyncCode');
+    const key = create
+        ? Array.from(crypto.getRandomValues(new Uint8Array(32)), value => value.toString(16).padStart(2, '0')).join('')
+        : input.value.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(key)) return refreshPersonalSyncUI('다른 기기에서 복사한 개인 동기화 코드를 입력하세요.');
+    const importLocal = document.getElementById('personalSyncImport').checked;
+    const importRegion = currentRegion;
+    const importPresets = importLocal ? readLocalPresets() : [];
+    const importFavorites = importLocal && importRegion
+        ? places.filter(place => place.favorite === true).map(place => String(place.id))
+        : [];
+    personalLinking = true;
+    refreshPersonalSyncUI('개인 저장 공간 연결 중…');
+    try {
+        const data = await serverPost('/api/personal/sync', { key, create });
+        if (personalAuthScope() !== scope) return;
+        if (!Array.isArray(data?.presets) || !data.favorites) throw new Error('개인 저장 목록을 읽을 수 없습니다.');
+        const existing = new Set(data.presets.map(preset => String(preset.id)));
+        const pending = importPresets.filter(preset => !existing.has(String(preset.id)))
+            .slice(0, Math.max(0, 200 - data.presets.length))
+            .map(preset => ({ type: 'preset', id: String(preset.id), value: preset }));
+        if (importRegion) for (const id of importFavorites) {
+            if (!(data.favorites[importRegion] || []).includes(id)) {
+                pending.push({ type: 'favorite', region: importRegion, id, value: true });
+            }
+        }
+        const profile = { key, scope, presets: data.presets, favorites: data.favorites, pending };
+        persistPersonalProfile(profile);
+        linkedPersonalProfile = profile;
+        input.value = '';
+        refreshPersonalViews();
+        refreshPersonalSyncUI();
+        await syncPersonalProfile();
+    } catch (error) {
+        refreshPersonalSyncUI(error.message);
+    } finally {
+        personalLinking = false;
+    }
+}
+
+async function copyPersonalSyncCode() {
+    const profile = activePersonalProfile();
+    if (!profile) return;
+    try {
+        await navigator.clipboard.writeText(profile.key);
+        refreshPersonalSyncUI('복사했습니다. 다른 기기의 설정에서 코드를 붙여넣으세요.');
+    } catch {
+        window.prompt('다른 기기에서 사용할 개인 동기화 코드를 복사하세요.', profile.key);
+    }
+}
+
+function clearPersonalProfile() {
+    linkedPersonalProfile = null;
+    localStorage.removeItem(PERSONAL_SYNC_KEY);
+}
+
+async function disconnectPersonalProfile() {
+    const profile = activePersonalProfile();
+    if (!profile) return;
+    await syncPersonalProfile();
+    if (activePersonalProfile() !== profile) return;
+    if (profile.pending.length) return refreshPersonalSyncUI('저장 대기 항목이 있습니다. 연결이 복구되면 다시 시도하세요.');
+    if (!window.confirm('이 기기의 연결을 해제하시겠습니까? 다시 연결하려면 개인 동기화 코드가 필요합니다.')) return;
+    clearPersonalProfile();
+    refreshPersonalViews();
+    refreshPersonalSyncUI();
+}
+
+window.addEventListener('focus', () => syncPersonalProfile());
+window.addEventListener('online', () => syncPersonalProfile());
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) syncPersonalProfile();
+});
+setInterval(() => { if (!document.hidden) syncPersonalProfile(); }, 30000);
+
 function loadPresets() {
-    let saved = localStorage.getItem(PRESETS_KEY);
-    presets = saved ? JSON.parse(saved) : [];
+    const profile = activePersonalProfile();
+    presets = profile ? effectivePersonalData(profile).presets : readLocalPresets();
     renderPresets();
 }
 
@@ -6334,7 +6516,7 @@ function addPreset() {
         }
 
         let preset = {
-            id: Date.now(),
+            id: typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now(),
             name: name,
             startPoint: {
                 name: startPoint.name,
@@ -6352,9 +6534,15 @@ function addPreset() {
             })
         };
 
-        presets.push(preset);
-        savePresets();
-        renderPresets();
+        const profile = activePersonalProfile();
+        if (profile) {
+            if (presets.length >= 200) return showTabStatus('tab-places', '개인 프리셋은 최대 200개까지 저장할 수 있습니다.', 'warning');
+            if (!queuePersonalOperations(profile, [{ type: 'preset', id: String(preset.id), value: preset }])) return;
+            loadPresets();
+        } else {
+            presets.push(preset);
+            savePresets();
+        }
         showTabStatus('tab-places', '✅ 프리셋 "' + preset.name + '" 저장됨!', 'ok');
     });
 }
@@ -6424,12 +6612,21 @@ function loadPreset(index) {
 }
 
 function deletePreset(index) {
+    const selected = presets[index];
+    if (!selected) return;
+    const profile = activePersonalProfile();
     showConfirmModal(
         '🗑️ 프리셋 삭제',
         '프리셋을 삭제하시겠습니까?',
         function() {
-            presets.splice(index, 1);
-            savePresets();
+            if (activePersonalProfile() !== profile) return;
+            if (profile) {
+                if (!queuePersonalOperations(profile, [{ type: 'preset', id: String(selected.id), value: null }])) return;
+                loadPresets();
+            } else {
+                presets = presets.filter(preset => preset.id !== selected.id);
+                savePresets();
+            }
             showTabStatus('tab-places', '🗑️ 프리셋 삭제됨', 'ok');
         }
     );
@@ -6624,26 +6821,16 @@ async function importPlaces(data) {
 let address = String(row['도로명주소'] || row['주소'] || row['address'] || row['Address'] || '').trim();
 let remark = String(row['비고'] || row['remark'] || row['Remark'] || '').trim();
 let dong = String(row['동정보'] || row['동'] || row['dong'] || '').trim();
-        const fields = Object.fromEntries(Object.entries(row).map(([key, value]) => [key.replace(/\s/g, '').toLowerCase(), value]));
-        const lat = Number(String(fields['위도'] ?? fields['lat'] ?? fields['latitude'] ?? '').replace(/,/g, '').trim());
-        const lng = Number(String(fields['경도'] ?? fields['lng'] ?? fields['lon'] ?? fields['longitude'] ?? '').replace(/,/g, '').trim());
-        const hasCoordinates = hasUsablePlaceCoordinates({ lat, lng });
-        const locationQuery = dong ? ('서울특별시 ' + currentRegion + ' ' + dong).replace(/\s+/g, ' ') : address;
         if (!name) continue;
         let normalized = normalizeName(name);
         let existing = places.find(function(p) { return normalizeName(p.name) === normalized; });
         if (existing) {
-if (existing.address !== address || existing.remark !== remark || existing.dong !== dong || (hasCoordinates && (Number(existing.lat) !== lat || Number(existing.lng) !== lng)) || !hasUsablePlaceCoordinates(existing)) {
+if (existing.address !== address || existing.remark !== remark || existing.dong !== dong) {
 existing.address = address;
 existing.remark = remark;
 if (dong) existing.dong = dong;
-                if (hasCoordinates) {
-                    existing.lat = lat;
-                    existing.lng = lng;
-                } else if (locationQuery && restKey) {
-                    existing.lat = 0;
-                    existing.lng = 0;
-                    rowsToGeocode.push({ name: name, address: locationQuery, existing: existing, fromDong: !!dong });
+                if (address && restKey) {
+                    rowsToGeocode.push({ name: name, address: address, existing: existing });
                 }
                 updated++;
             } else {
@@ -6654,15 +6841,15 @@ if (dong) existing.dong = dong;
 id: Date.now().toString(36) + Math.random().toString(36).substr(2, 5),
 name: name,
 address: address,
-lat: hasCoordinates ? lat : 0,
-lng: hasCoordinates ? lng : 0,
+lat: 0,
+lng: 0,
 remark: remark,
 dong: dong || '',
 favorite: false
 };
             places.push(newPlace);
-            if (!hasCoordinates && locationQuery && restKey) {
-                rowsToGeocode.push({ name: name, address: locationQuery, existing: newPlace, fromDong: !!dong });
+            if (address && restKey) {
+                rowsToGeocode.push({ name: name, address: address, existing: newPlace });
             }
             added++;
         }
@@ -6674,11 +6861,10 @@ favorite: false
         });
         for (let i = 0; i < rowsToGeocode.length; i++) {
     let item = rowsToGeocode[i];
-    if (item.existing && hasUsablePlaceCoordinates(item.geo)) {
+    if (item.existing && item.geo) {
         item.existing.lat = item.geo.lat;
         item.existing.lng = item.geo.lng;
-        if (!item.fromDong) item.existing.address = item.geo.address || item.existing.address;
-        item.existing.coordinateSource = item.fromDong ? 'dong' : 'address';
+        item.existing.address = item.geo.address || item.existing.address;
         if (!item.existing.dong) {
             let dong = await extractDongFromCoords(item.geo.lat, item.geo.lng);
             if (!dong || dong === '기타') {
@@ -7716,6 +7902,8 @@ document.addEventListener(
         loadRegionList();
 
         loadPresets();
+        refreshPersonalSyncUI();
+        syncPersonalProfile();
 
         initDarkMode();
 
@@ -12414,6 +12602,9 @@ async function authorizeFieldPilot(inputId) {
 
         applyAuthorizationState();
         loadRegionList();
+        loadPresets();
+        refreshPersonalSyncUI();
+        syncPersonalProfile();
 
 if (
     fieldPilotAuth.role === 'region' &&
@@ -12974,6 +13165,13 @@ function handleAuthExpired() {
     }
 }
 async function logoutFieldPilot() {
+    if (activePersonalProfile()?.pending.length) {
+        await syncPersonalProfile();
+        if (activePersonalProfile()?.pending.length) {
+            if (!window.confirm('아직 동기화되지 않은 개인 저장 변경이 있습니다. 이 변경을 버리고 로그아웃하시겠습니까?')) return;
+        }
+    }
+    clearPersonalProfile();
 
     try {
 
